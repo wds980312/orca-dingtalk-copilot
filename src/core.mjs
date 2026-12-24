@@ -9,6 +9,7 @@ export const MAX_MESSAGE_CHARS = 16000
 export const MAX_REPLY_PROMPT_CHARS = 1000
 export const MAX_CONFIG_BYTES = 200000
 export const MAX_RULES = 20
+export const MAX_TARGET_CHAT_ID = 128
 export const MAX_TARGETS = 20
 export const MAX_ALLOWED_SENDERS = 100
 export const MAX_LISTENER_SCOPES = 20
@@ -74,6 +75,9 @@ export const AUTO_COOLDOWN_MAX_SECONDS = 86400
 export const AUTO_DAILY_LIMIT_MAX = 10000
 export const RECONNECT_DELAYS_MS = [3000, 10000, 30000, 60000]
 export const MAX_RECONNECT_FAILURES = 5
+export const LOW_FREQUENCY_RETRY_MS = 300000
+export const SLEEP_WAKE_TICK_MS = 30000
+export const SLEEP_WAKE_GAP_MS = 90000
 export const AUTH_EXPIRY_WARNING_DAYS = 3
 
 export const REJECTION_REASON_LABELS = {
@@ -95,6 +99,11 @@ export const REJECTION_REASON_LABELS = {
 export function reconnectDelayMs(failures) {
   const index = Math.max(0, Math.min(RECONNECT_DELAYS_MS.length - 1, Number(failures || 1) - 1))
   return RECONNECT_DELAYS_MS[index]
+}
+
+export function isSleepWakeGap(previousAt, currentAt, gapMs = SLEEP_WAKE_GAP_MS) {
+  if (!Number.isFinite(previousAt) || !Number.isFinite(currentAt) || !Number.isFinite(gapMs)) return false
+  return currentAt - previousAt > gapMs
 }
 
 export function parsePrefixes(value) {
@@ -163,11 +172,85 @@ export function migrateLegacyConfig(input) {
         kind,
         sessionMode: rule.sessionMode ?? 'continuous',
         matchMode: rule.matchMode ?? 'prefix',
-        replyPrompt: typeof rule.replyPrompt === 'string' ? rule.replyPrompt : ''
+        replyPrompt: typeof rule.replyPrompt === 'string' ? rule.replyPrompt : '',
+        targetChatId: rule.targetChatId ?? '',
+        expiresAt: rule.expiresAt ?? ''
       }
     })
     : []
   return { ...input, rules }
+}
+
+export function normalizeTargetChatId(value) {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') throw new Error('目标会话 ID 格式错误')
+  let id = value.trim()
+  if (!id) return ''
+  for (const prefix of ['orca_session_id:', 'chat:']) {
+    if (id.startsWith(prefix)) {
+      id = id.slice(prefix.length)
+      break
+    }
+  }
+  if (!id) throw new Error('目标会话 ID 格式错误')
+  if (id.length > MAX_TARGET_CHAT_ID || /[\s\0-\x1f\x7f]/.test(id)) {
+    throw new Error(`目标会话 ID 格式错误：最多 ${MAX_TARGET_CHAT_ID} 个字符且不能包含空白或控制字符`)
+  }
+  return id
+}
+
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/
+const ISO_TIMEZONE_RE = /^([+-])(\d{2}):?(\d{2})$/
+
+function isLeapYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+}
+
+function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28
+  return [4, 6, 9, 11].includes(month) ? 30 : 31
+}
+
+export function isIsoTimestamp(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  const match = ISO_TIMESTAMP_RE.exec(trimmed)
+  if (!match) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  if (month < 1 || month > 12) return false
+  if (day < 1 || day > daysInMonth(year, month)) return false
+  if (match[4] !== undefined) {
+    if (Number(match[4]) > 23 || Number(match[5]) > 59) return false
+    if (match[6] !== undefined && Number(match[6]) > 59) return false
+    const timezone = match[8]
+    if (timezone && timezone !== 'Z') {
+      const tzMatch = ISO_TIMEZONE_RE.exec(timezone)
+      if (!tzMatch || Number(tzMatch[2]) > 23 || Number(tzMatch[3]) > 59) return false
+    }
+  }
+  return Number.isFinite(Date.parse(trimmed))
+}
+
+export function isRuleExpired(rule, now = Date.now()) {
+  if (rule?.enabled !== true) return false
+  if (typeof rule.expiresAt !== 'string') return false
+  const raw = rule.expiresAt.trim()
+  if (!raw) return false
+  const expires = Date.parse(raw)
+  if (!Number.isFinite(expires)) return false
+  return expires <= now
+}
+
+export function expireRulesInConfig(config, now = Date.now()) {
+  const rules = Array.isArray(config?.rules) ? config.rules : []
+  if (!rules.some(rule => isRuleExpired(rule, now))) return config
+  return {
+    ...config,
+    rules: rules.map(rule => (isRuleExpired(rule, now) ? { ...rule, enabled: false } : rule))
+  }
 }
 
 function normalizedRule(rule) {
@@ -190,6 +273,17 @@ function normalizedRule(rule) {
       !MATCH_MODES.includes(matchMode)) {
     throw new Error('规则类型错误')
   }
+  const targetChatId = normalizeTargetChatId(rule.targetChatId ?? '')
+  if (targetChatId && rule.mode !== 'exec') {
+    throw new Error('仅执行（exec）模式才支持指定目标会话 ID')
+  }
+  const rawExpiresAt = rule.expiresAt ?? ''
+  if (typeof rawExpiresAt !== 'string' ||
+      rawExpiresAt.trim().length > 64 ||
+      (rawExpiresAt.trim() && !isIsoTimestamp(rawExpiresAt))) {
+    throw new Error('到期时间需为合法的 ISO-8601 时间戳')
+  }
+  const expiresAt = rawExpiresAt.trim()
   const rawTargets = rule.targets !== undefined ? rule.targets : (rule.target ?? [])
   if (typeof rawTargets !== 'string' && !Array.isArray(rawTargets)) throw new Error('监听目标格式错误')
   const targets = ['all-group', 'all-direct'].includes(rule.kind)
@@ -219,7 +313,7 @@ function normalizedRule(rule) {
     id: rule.id, name: rule.name, enabled: rule.enabled, kind: rule.kind,
     targets, bot: rule.bot, prefix: rule.prefix,
     allowedSenders: allowedSenders.join(','), mode: rule.mode,
-    sessionMode, matchMode, replyPrompt
+    sessionMode, matchMode, replyPrompt, targetChatId, expiresAt
   }
 }
 
@@ -1441,8 +1535,11 @@ function extractCliError(envelope) {
 function runJson(binary, args, input = '', signal, options = {}) {
   return new Promise((resolve, reject) => {
     const timeoutMs = Number.isInteger(options?.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 65000
-    const child = spawn(resolveExecutable(binary), args, {
-      shell: false,
+    const resolvedBinary = resolveExecutable(binary)
+    const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolvedBinary)
+    const child = spawn(resolvedBinary, args, {
+      shell: useShell,
+      windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       signal,
       ...(options?.cwd ? { cwd: options.cwd } : {})

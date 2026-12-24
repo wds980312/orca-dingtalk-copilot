@@ -14,7 +14,9 @@ import {
   summarizeQuestionForTitle, buildJobChatTitle,
   extractQuotedInfo, extractIssueKeys, topicTextSimilarity, hasContinuationCue, pickTopicSessions,
   diagnoseUnmatchedEvent, TOPIC_SESSION_WINDOW_MS, REJECTION_REASON_LABELS,
-  eventSafetyReason, manualTriggerQuestion, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_PAYLOAD_BYTES
+  eventSafetyReason, manualTriggerQuestion, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_PAYLOAD_BYTES,
+  MAX_TARGET_CHAT_ID, normalizeTargetChatId, isIsoTimestamp, isRuleExpired, expireRulesInConfig,
+  LOW_FREQUENCY_RETRY_MS, SLEEP_WAKE_TICK_MS, SLEEP_WAKE_GAP_MS, isSleepWakeGap
 } from '../src/core.mjs'
 
 const rule = {
@@ -130,6 +132,15 @@ test('event evaluation reports why a message was ignored and reconnect backoff f
   assert.equal(reconnectDelayMs(4), 60000)
   assert.equal(reconnectDelayMs(5), 60000)
   assert.equal(reconnectDelayMs(0), 3000)
+  assert.equal(LOW_FREQUENCY_RETRY_MS, 300000)
+  assert.equal(SLEEP_WAKE_TICK_MS, 30000)
+  assert.equal(SLEEP_WAKE_GAP_MS, 90000)
+  assert.equal(isSleepWakeGap(0, 90000), false)
+  assert.equal(isSleepWakeGap(0, 90001), true)
+  assert.equal(isSleepWakeGap(0, 120000), true)
+  assert.equal(isSleepWakeGap(120000, 100000), false)
+  assert.equal(isSleepWakeGap(0, Number.NaN), false)
+  assert.equal(isSleepWakeGap(Number.POSITIVE_INFINITY, 1), false)
 })
 
 test('explicit group, all-group, sender, all-direct and at-me semantics work', () => {
@@ -883,4 +894,168 @@ test('manual trigger safety and question helpers preserve raw content and enforc
   assert.equal(manualTriggerQuestion(rule, { ...event, content: '  未命中前缀保留原文  ' }), '未命中前缀保留原文')
   assert.equal(manualTriggerQuestion(rule, { ...event, content: '   ' }), '')
   assert.equal(manualTriggerQuestion(rule, { ...event, content: '字'.repeat(16001) }), '')
+})
+
+test('targetChatId defaults to empty, strips known prefixes and only allows exec mode', () => {
+  assert.equal(MAX_TARGET_CHAT_ID, 128)
+  assert.equal(normalizeTargetChatId(undefined), '')
+  assert.equal(normalizeTargetChatId(null), '')
+  assert.equal(normalizeTargetChatId(''), '')
+  assert.equal(normalizeTargetChatId('   '), '')
+  assert.equal(normalizeTargetChatId(' cid-1 '), 'cid-1')
+  assert.equal(normalizeTargetChatId('chat:cid-2'), 'cid-2')
+  assert.equal(normalizeTargetChatId('orca_session_id:chat-3'), 'chat-3')
+  assert.equal(normalizeTargetChatId('chat:orca_session_id:x'), 'orca_session_id:x')
+  assert.equal(normalizeTargetChatId('a'.repeat(128)), 'a'.repeat(128))
+
+  for (const bad of [123, true, {}, [], ['cid']]) {
+    assert.throws(() => normalizeTargetChatId(bad), /目标会话 ID 格式错误/)
+  }
+  assert.throws(() => normalizeTargetChatId('chat:'), /目标会话 ID 格式错误/)
+  assert.throws(() => normalizeTargetChatId('orca_session_id:   '), /目标会话 ID 格式错误/)
+  assert.throws(() => normalizeTargetChatId('a'.repeat(129)), /最多 128 个字符/)
+  assert.throws(() => normalizeTargetChatId('cid with space'), /不能包含空白或控制字符/)
+  assert.throws(() => normalizeTargetChatId('cid\tx'), /不能包含空白或控制字符/)
+  assert.throws(() => normalizeTargetChatId('cid\u0000x'), /不能包含空白或控制字符/)
+  assert.throws(() => normalizeTargetChatId('cid\u007fx'), /不能包含空白或控制字符/)
+
+  const base = { ...defaults, profile: 'corp:user' }
+  const defaulted = validateConfig({ ...base, rules: [rule] }).rules[0]
+  assert.equal(defaulted.targetChatId, '')
+  assert.equal(defaulted.expiresAt, '')
+
+  const withTarget = validateConfig({
+    ...base,
+    rules: [{ ...rule, mode: 'exec', targetChatId: 'chat:cid-exec' }]
+  }).rules[0]
+  assert.equal(withTarget.targetChatId, 'cid-exec')
+  assert.equal(withTarget.mode, 'exec')
+
+  assert.equal(validateConfig({
+    ...base,
+    rules: [{ ...rule, mode: 'exec', targetChatId: 'orca_session_id:cid-exec' }]
+  }).rules[0].targetChatId, 'cid-exec')
+
+  assert.throws(() => validateConfig({
+    ...base,
+    rules: [{ ...rule, mode: 'review', targetChatId: 'cid-exec' }]
+  }), /仅执行（exec）模式才支持指定目标会话 ID/)
+  assert.throws(() => validateConfig({
+    ...base,
+    rules: [{ ...rule, mode: 'auto', targetChatId: 'orca_session_id:cid-exec' }]
+  }), /仅执行（exec）模式才支持指定目标会话 ID/)
+  assert.throws(() => validateConfig({
+    ...base,
+    rules: [{ ...rule, enabled: false, mode: 'review', targetChatId: 'cid-exec' }]
+  }), /仅执行（exec）模式才支持指定目标会话 ID/)
+  assert.throws(() => validateConfig({
+    ...base,
+    rules: [{ ...rule, mode: 'exec', targetChatId: 'bad id' }]
+  }), /目标会话 ID 格式错误/)
+  assert.equal(validateConfig({
+    ...base,
+    rules: [{ ...rule, mode: 'exec', targetChatId: '   ' }]
+  }).rules[0].targetChatId, '')
+})
+
+test('expiresAt validates strict ISO timestamps and defaults to empty', () => {
+  for (const good of [
+    '2026-12-23',
+    '2026-12-23T10:00',
+    '2026-12-23T10:00:00',
+    '2026-12-23T10:00:00.5',
+    '2026-12-23T10:00:00.123',
+    '2026-12-23T10:00:00Z',
+    '2026-12-23T10:00:00+08:00',
+    '2026-12-23T10:00:00+0800',
+    '2026-12-23T10:00:00-05:30',
+    '2024-02-29',
+    '2026-12-23T10:00+08:00'
+  ]) {
+    assert.equal(isIsoTimestamp(good), true, good)
+  }
+  for (const bad of [
+    '', '   ', '2026-02-29', '2026-02-31', '2026-04-31', '2026-13-01', '2026-00-10',
+    '2026-12-23T24:00', '2026-12-23T10:60', '2026-12-23T10:00:60',
+    '2026-12-23T10:00:00+24:00', '2026-12-23T10:00:00+08:60',
+    '2026-12-23T10:00:00.1234Z', '2026/12/23', '2026-12-23 10:00:00',
+    '2026-12-23T10', 'tomorrow', null, undefined, 20261223
+  ]) {
+    assert.equal(isIsoTimestamp(bad), false, String(bad))
+  }
+
+  const base = { ...defaults, profile: 'corp:user' }
+  assert.equal(validateConfig({ ...base, rules: [rule] }).rules[0].expiresAt, '')
+  assert.equal(validateConfig({ ...base, rules: [{ ...rule, expiresAt: null }] }).rules[0].expiresAt, '')
+  for (const value of ['2026-12-23T10:00:00Z', '2026-12-23T10:00:00+08:00', '2026-12-23T10:00']) {
+    assert.equal(validateConfig({ ...base, rules: [{ ...rule, expiresAt: value }] }).rules[0].expiresAt, value)
+  }
+  assert.equal(validateConfig({
+    ...base,
+    rules: [{ ...rule, expiresAt: ' 2026-12-23T10:00:00Z ' }]
+  }).rules[0].expiresAt, '2026-12-23T10:00:00Z')
+
+  for (const bad of ['2026-02-31', 'tomorrow', '2026-12-23T25:00:00Z', 123, {}, 'x'.repeat(65)]) {
+    assert.throws(() => validateConfig({
+      ...base,
+      rules: [{ ...rule, expiresAt: bad }]
+    }), /到期时间需为合法的 ISO-8601 时间戳/)
+  }
+})
+
+test('migrateLegacyConfig fills targetChatId and expiresAt defaults', () => {
+  const migrated = migrateLegacyConfig({
+    rules: [
+      { ...rule, targetChatId: undefined, expiresAt: undefined },
+      { ...rule, id: 'two', targetChatId: null, expiresAt: null },
+      { ...rule, id: 'three', targetChatId: 'chat:cid-3', expiresAt: '2026-12-31T00:00:00Z' }
+    ]
+  })
+  assert.equal(migrated.rules[0].targetChatId, '')
+  assert.equal(migrated.rules[0].expiresAt, '')
+  assert.equal(migrated.rules[1].targetChatId, '')
+  assert.equal(migrated.rules[1].expiresAt, '')
+  assert.equal(migrated.rules[2].targetChatId, 'chat:cid-3')
+  assert.equal(migrated.rules[2].expiresAt, '2026-12-31T00:00:00Z')
+})
+
+test('expired rules are detected and disabled without mutating the input config', () => {
+  const expiresAt = '2026-12-23T10:00:00Z'
+  const boundary = Date.parse(expiresAt)
+  const active = { ...rule, targetChatId: 'cid-target', expiresAt, extra: 'keep' }
+
+  assert.equal(isRuleExpired(active, boundary - 1), false)
+  assert.equal(isRuleExpired(active, boundary), true)
+  assert.equal(isRuleExpired(active, boundary + 1), true)
+  assert.equal(isRuleExpired({ ...active, enabled: false }, boundary + 1), false)
+  assert.equal(isRuleExpired({ ...rule, expiresAt: '' }, boundary + 1), false)
+  assert.equal(isRuleExpired({ ...rule, expiresAt: '   ' }, boundary + 1), false)
+  assert.equal(isRuleExpired({ ...rule, expiresAt: 'not-a-date' }, boundary + 1), false)
+  assert.equal(isRuleExpired({ ...rule, expiresAt: null }, boundary + 1), false)
+  assert.equal(isRuleExpired(null, boundary), false)
+
+  const other = { ...rule, id: 'two', expiresAt: '2099-01-01T00:00:00Z' }
+  const config = { ...defaults, profile: 'corp:user', rules: [active, other] }
+
+  const unchanged = expireRulesInConfig(config, boundary - 1)
+  assert.equal(unchanged, config)
+
+  const disabledOnly = { ...config, rules: [{ ...active, enabled: false }] }
+  assert.equal(expireRulesInConfig(disabledOnly, boundary), disabledOnly)
+
+  const snapshot = JSON.stringify(config)
+  const expired = expireRulesInConfig(config, boundary)
+  assert.notEqual(expired, config)
+  assert.equal(expired.profile, 'corp:user')
+  assert.equal(expired.rules.length, 2)
+  assert.notEqual(expired.rules[0], active)
+  assert.equal(expired.rules[0].enabled, false)
+  assert.equal(expired.rules[0].targetChatId, 'cid-target')
+  assert.equal(expired.rules[0].expiresAt, expiresAt)
+  assert.equal(expired.rules[0].extra, 'keep')
+  assert.equal(expired.rules[0].name, active.name)
+  assert.equal(expired.rules[1], other)
+  assert.equal(expired.rules[1].enabled, true)
+  assert.equal(config.rules[0].enabled, true)
+  assert.equal(JSON.stringify(config), snapshot)
 })

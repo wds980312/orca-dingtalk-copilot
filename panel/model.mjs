@@ -152,6 +152,40 @@ export function validateTriggerRegex(raw) {
   return ''
 }
 
+export function normalizeTargetChatId(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (trimmed.startsWith('orca_session_id:')) return trimmed.slice('orca_session_id:'.length)
+  if (trimmed.startsWith('chat:')) return trimmed.slice('chat:'.length)
+  return trimmed
+}
+
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/
+
+export function isValidIsoTimestamp(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  const match = ISO_TIMESTAMP_RE.exec(trimmed)
+  if (!match) return false
+  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3])
+  if (month < 1 || month > 12) return false
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if (day < 1 || day > daysInMonth[month - 1]) return false
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]), minute = Number(match[5])
+    const second = match[6] === undefined ? 0 : Number(match[6])
+    if (hour > 23 || minute > 59 || second > 59) return false
+    const zone = match[8]
+    if (zone && zone !== 'Z') {
+      const digits = zone.slice(1).replace(':', '')
+      if (Number(digits.slice(0, 2)) > 23 || Number(digits.slice(2)) > 59) return false
+    }
+  }
+  return Number.isFinite(Date.parse(trimmed))
+}
+
 export function validateRuleDraft(rule) {
   const issues = []
   if (!rule) return issues
@@ -186,6 +220,22 @@ export function validateRuleDraft(rule) {
   }
   if (rule.matchMode !== undefined && !['prefix', 'contains', 'regex'].includes(rule.matchMode)) {
     issues.push('触发词匹配方式无效。')
+  }
+  const rawTargetChatId = String(rule.targetChatId ?? '').trim()
+  if (rawTargetChatId) {
+    const targetChatId = normalizeTargetChatId(rawTargetChatId)
+    if (!targetChatId) {
+      issues.push('目标会话 ID 格式错误。')
+    } else {
+      if (rule.mode !== 'exec') issues.push('仅执行（exec）模式才支持指定目标会话 ID')
+      if (targetChatId.length > 128 || /[\s\0-\x1f\x7f]/.test(targetChatId)) {
+        issues.push('目标会话 ID 不能超过 128 个字符且不能包含空白或控制字符。')
+      }
+    }
+  }
+  const rawExpiresAt = String(rule.expiresAt ?? '').trim()
+  if (rawExpiresAt && !isValidIsoTimestamp(rawExpiresAt)) {
+    issues.push('到期时间需为合法的 ISO-8601 时间戳。')
   }
   return issues
 }

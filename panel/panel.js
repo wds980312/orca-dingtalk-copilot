@@ -345,7 +345,7 @@ function addRule() {
   const rule = {
     id: `rule_${crypto.randomUUID()}`, name: '新规则', enabled: false, kind: 'group', targets: [],
     bot: options.bots[0] || '', prefix: 'bug, 看下, 报错', allowedSenders: '', mode: 'review',
-    sessionMode: 'continuous', matchMode: 'contains', replyPrompt: ''
+    sessionMode: 'continuous', matchMode: 'contains', replyPrompt: '', targetChatId: '', expiresAt: ''
   }
   change({ rules: [...draft.rules, rule] }); chooseRule(rule.id, true)
 }
@@ -956,9 +956,25 @@ function renderEditor() {
   )
   if (rule.mode === 'auto') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 答案将直接以你的身份发送（带“AI助手回复，非本人”标记）。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。'))
   if (rule.mode === 'exec') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 会直接执行任务；插件不会向钉钉发送任何回复，也不贴「收到」表情。任务完成后在消息列表标为“已执行”，可查看 Bot 输出但不会发送；Bot 的本机工具权限仍由 Orca 中该 Bot 的配置决定。'))
+  const targetChatIdField = input('目标会话 ID（可选，仅执行（exec）模式可用）', rule.targetChatId || '', value => patch({ targetChatId: value }), {
+    maxLength: 128,
+    placeholder: 'chat-xxx（可带 chat: 或 orca_session_id: 前缀）',
+    disabled: rule.mode !== 'exec'
+  })
+  const expiresAtField = input('到期自动停用时间（可选，ISO-8601）', rule.expiresAt || '', value => patch({ expiresAt: value }), {
+    maxLength: 64,
+    placeholder: '2026-12-31T23:59:59+08:00'
+  })
+
   form.append(disclosure('高级：会话与回复要求',
     select('会话模式', rule.sessionMode, [{ value: 'continuous', label: '连续对话' }, { value: 'topic', label: '按话题分组' }, { value: 'single', label: '每次独立' }], sessionMode => patch({ sessionMode })),
     el('p', { class: 'small muted' }, '连续对话：同一规则、会话和发送人复用同一个 Orca 会话以保留上下文；若发现上次任务仍在运行，会自动开启新会话隔离，避免回答串台。按话题分组：按引用回复、消息里的编号（如 ABC-123）或近期相似话题，自动归到对应会话；识别为新话题时新开会话并命名。每次独立：每条消息新开会话，不保留上下文（拆条消息仍会先合并再处理）。'),
+    targetChatIdField,
+    rule.mode !== 'exec'
+      ? el('p', { class: 'small muted' }, '目标会话 ID 仅在“仅执行（exec）”模式下可用；当前模式已禁用该输入并保留原值，如需修改或清空请先切换为仅执行模式。')
+      : el('p', { class: 'small muted' }, '仅执行模式下，将消息交给指定的 Orca 会话处理；留空使用默认会话。可填写纯会话 ID，或带 chat: / orca_session_id: 前缀。'),
+    expiresAtField,
+    el('p', { class: 'small muted' }, '到期后自动停用该规则（ISO-8601 时间戳，例如 2026-12-31T23:59:59+08:00）；留空表示不自动停用。'),
     promptField
   ))
   if (['group', 'all-group', 'at-me'].includes(rule.kind) || legacyDirectAllow.length > 0) {

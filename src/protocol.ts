@@ -5,6 +5,19 @@ export type Rule = {
   id: string; name: string; enabled: boolean; kind: RuleKind
   targets: string[]; bot: string; prefix: string; allowedSenders: string
   mode: 'review' | 'auto' | 'exec'; sessionMode: SessionMode; matchMode: MatchMode; replyPrompt: string
+  targetChatId?: string; expiresAt?: string
+}
+export type RuleListItem = Rule & { listenerStatus: string }
+export type ListRulesResult = { running: boolean; profile: string; rules: RuleListItem[] }
+export type UpsertRuleInput = { rule: Partial<Rule> & { id: string }; labels?: Record<string, string>; autoStart?: boolean }
+export type UpsertRuleResult = {
+  ok: true; action: 'created' | 'updated'; rule: Rule
+  running: boolean; listeners: Record<string, string>; notice: string
+}
+export type RemoveRuleInput = { id: string }
+export type RemoveRuleResult = {
+  ok: true; removed: boolean; remainingCount: number
+  running: boolean; listeners: Record<string, string>
 }
 export type MediaRef = {
   mediaId: string; messageId: string; conversationId: string; label?: string
@@ -104,6 +117,9 @@ declare module 'orca' {
     }
     'bridge.simulate': { input: { ruleId?: string; content: string }; output: Snapshot }
     'bridge.triggerDiagnostic': { input: { id: string; ruleId: string }; output: Snapshot }
+    'bridge.listRules': { output: ListRulesResult }
+    'bridge.upsertRule': { input: UpsertRuleInput; output: UpsertRuleResult }
+    'bridge.removeRule': { input: RemoveRuleInput; output: RemoveRuleResult }
   }
   interface PluginPanelEvents { 'bridge.changed': Snapshot; 'bridge.navigate': { tab: string } }
 }

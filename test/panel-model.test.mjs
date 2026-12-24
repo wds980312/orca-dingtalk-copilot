@@ -4,7 +4,8 @@ import {
   reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes,
   normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
   profileWarning, scopeCategory, switchScopeCategory, switchScopeTargetMode,
-  formatJobMeta, canResetJobSession, diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId
+  formatJobMeta, canResetJobSession, diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId,
+  normalizeTargetChatId, isValidIsoTimestamp
 } from '../panel/model.mjs'
 
 const rules = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id, enabled: true, targets: [id], allowedSenders: '' }))
@@ -228,6 +229,119 @@ test('canResetJobSession only allows non-simulated mapped jobs on continuous rul
   assert.equal(canResetJobSession({ ...baseJob, sessionMapped: false }, ruleList), false)
   assert.equal(canResetJobSession({ ...baseJob, status: 'working' }, ruleList), false)
   assert.equal(canResetJobSession({ ...baseJob, hasSession: false }, ruleList), false)
+})
+
+test('normalizeTargetChatId trims and strips supported prefixes', () => {
+  assert.equal(normalizeTargetChatId(null), '')
+  assert.equal(normalizeTargetChatId(undefined), '')
+  assert.equal(normalizeTargetChatId(123), '')
+  assert.equal(normalizeTargetChatId('   '), '')
+  assert.equal(normalizeTargetChatId('  chat-1  '), 'chat-1')
+  assert.equal(normalizeTargetChatId('chat:chat-1'), 'chat-1')
+  assert.equal(normalizeTargetChatId('orca_session_id:chat-1'), 'chat-1')
+  assert.equal(normalizeTargetChatId('  chat: chat-1 '), ' chat-1')
+  assert.equal(normalizeTargetChatId('chat:orca_session_id:x'), 'orca_session_id:x')
+  assert.equal(normalizeTargetChatId('chat:'), '')
+  assert.equal(normalizeTargetChatId('orca_session_id:'), '')
+})
+
+test('isValidIsoTimestamp accepts strict common ISO-8601 timestamps', () => {
+  for (const value of [
+    '2026-12-31',
+    '2024-02-29',
+    '2026-12-31T23:59',
+    '2026-12-31T23:59:59',
+    '2026-12-31T23:59:59.1',
+    '2026-12-31T23:59:59.12',
+    '2026-12-31T23:59:59.123',
+    '2026-12-31T23:59:59Z',
+    '2026-12-31T23:59:59+08:00',
+    '2026-12-31T23:59:59+0800',
+    '2026-12-31T23:59:59-05:30',
+    ' 2026-12-31T23:59:59+08:00 '
+  ]) {
+    assert.equal(isValidIsoTimestamp(value), true, value)
+  }
+  for (const value of [
+    null, undefined, 20261231, '', '   ', '2026-1-01', '2026-13-01', '2026-00-10',
+    '2026-02-30', '2025-02-29', '2026-12-32', '2026-12-31T24:00', '2026-12-31T23:60',
+    '2026-12-31T23:59:60', '2026-12-31T23:59:59.1234', '2026-12-31 23:59:59',
+    '2026-12-31T23:59:59+24:00', '2026-12-31T23:59:59+08:60', '2026-12-31T23:59:59.',
+    'not-a-date'
+  ]) {
+    assert.equal(isValidIsoTimestamp(value), false, String(value))
+  }
+})
+
+test('validateRuleDraft validates targetChatId and expiresAt regardless of enabled', () => {
+  const base = { id: 'r1', name: 'ok', enabled: true, kind: 'group', targets: ['g'], bot: 'Bot', prefix: 'bug', mode: 'exec', sessionMode: 'continuous', replyPrompt: '' }
+  assert.deepEqual(validateRuleDraft(base), [])
+  assert.deepEqual(validateRuleDraft({ ...base, targetChatId: '', expiresAt: '' }), [])
+  assert.deepEqual(validateRuleDraft({ ...base, targetChatId: null, expiresAt: null }), [])
+  assert.deepEqual(validateRuleDraft({ ...base, targetChatId: 'chat-1', expiresAt: '2026-12-31T23:59:59+08:00' }), [])
+  assert.deepEqual(validateRuleDraft({ ...base, targetChatId: 'chat:chat-1' }), [])
+  assert.deepEqual(validateRuleDraft({ ...base, targetChatId: 'orca_session_id:chat-1' }), [])
+
+  assert.ok(validateRuleDraft({ ...base, targetChatId: 'chat:' }).includes('目标会话 ID 格式错误。'))
+  assert.ok(validateRuleDraft({ ...base, targetChatId: 'orca_session_id:' }).includes('目标会话 ID 格式错误。'))
+  assert.ok(validateRuleDraft({ ...base, mode: 'review', targetChatId: 'chat-1' }).some(issue => issue.includes('仅执行（exec）模式')))
+  assert.ok(validateRuleDraft({ ...base, mode: 'auto', targetChatId: 'chat-1' }).some(issue => issue.includes('仅执行（exec）模式')))
+  assert.deepEqual(validateRuleDraft({ ...base, mode: 'review', targetChatId: '' }), [])
+  assert.deepEqual(validateRuleDraft({ ...base, targetChatId: 'a'.repeat(128) }), [])
+  assert.ok(validateRuleDraft({ ...base, targetChatId: 'a'.repeat(129) }).some(issue => issue.includes('128 个字符')))
+  for (const bad of ['a b', 'a\tb', 'a\nb', 'a\u0000b', 'a\u007fb']) {
+    assert.ok(validateRuleDraft({ ...base, targetChatId: bad }).some(issue => issue.includes('空白或控制字符')), JSON.stringify(bad))
+  }
+
+  assert.deepEqual(validateRuleDraft({ ...base, expiresAt: '2026-12-31' }), [])
+  assert.ok(validateRuleDraft({ ...base, expiresAt: '2026-02-30' }).includes('到期时间需为合法的 ISO-8601 时间戳。'))
+  assert.ok(validateRuleDraft({ ...base, expiresAt: 'tomorrow' }).includes('到期时间需为合法的 ISO-8601 时间戳。'))
+
+  assert.deepEqual(validateRuleDraft({ ...base, enabled: false, targetChatId: 'orca_session_id:chat-1', expiresAt: '2026-12-31T23:59Z' }), [])
+  assert.ok(validateRuleDraft({ ...base, enabled: false, targetChatId: 'chat:' }).some(issue => issue.includes('格式错误')))
+  assert.ok(validateRuleDraft({ ...base, enabled: false, mode: 'review', targetChatId: 'chat-1' }).some(issue => issue.includes('仅执行（exec）模式')))
+  assert.ok(validateRuleDraft({ ...base, enabled: false, expiresAt: 'bad' }).some(issue => issue.includes('ISO-8601')))
+})
+
+test('panel preserves targetChatId and expiresAt through rule transformations and patches', () => {
+  const rule = {
+    id: 'r1', name: '执行规则', enabled: true, kind: 'group', targets: ['g1'], bot: 'Bot',
+    prefix: 'bug', allowedSenders: '', mode: 'exec', sessionMode: 'continuous',
+    matchMode: 'contains', replyPrompt: '', targetChatId: 'orca_session_id:chat-1',
+    expiresAt: '2026-12-31T23:59:59+08:00'
+  }
+  const copy = duplicateRule(rule, 'r2')
+  assert.equal(copy.targetChatId, 'orca_session_id:chat-1')
+  assert.equal(copy.expiresAt, '2026-12-31T23:59:59+08:00')
+  assert.equal(copy.enabled, false)
+
+  const [switched] = accountRules([rule])
+  assert.equal(switched.targetChatId, 'orca_session_id:chat-1')
+  assert.equal(switched.expiresAt, '2026-12-31T23:59:59+08:00')
+
+  const pruned = pruneLabels({ profile: 'corp:me', rules: [rule], labels: {} })
+  assert.equal(pruned.rules[0].targetChatId, 'orca_session_id:chat-1')
+  assert.equal(pruned.rules[0].expiresAt, '2026-12-31T23:59:59+08:00')
+
+  const other = { ...rule, id: 'r2', name: '第二条' }
+  const reordered = reorderRules([rule, other], 'r1', 'r2', true)
+  assert.deepEqual(reordered.map(item => [item.targetChatId, item.expiresAt]), [
+    ['orca_session_id:chat-1', '2026-12-31T23:59:59+08:00'],
+    ['orca_session_id:chat-1', '2026-12-31T23:59:59+08:00']
+  ])
+
+  // Simulate panel edit paths: changeRule spread patch, clone(draft), select mode change and save prune.
+  let draft = structuredClone({ profile: 'corp:me', rules: [rule], labels: {} })
+  const changeRule = (id, patch) => {
+    draft = { ...draft, rules: draft.rules.map(item => item.id === id ? { ...item, ...patch } : item) }
+  }
+  changeRule('r1', { name: '改名' })
+  changeRule('r1', { expiresAt: '2027-01-01T00:00:00Z' })
+  changeRule('r1', { targetChatId: 'chat-2' })
+  const saved = pruneLabels(structuredClone(draft))
+  assert.equal(saved.rules[0].name, '改名')
+  assert.equal(saved.rules[0].targetChatId, 'chat-2')
+  assert.equal(saved.rules[0].expiresAt, '2027-01-01T00:00:00Z')
 })
 
 test('diagnostic manual trigger labels explain bot, action and default rule', () => {
